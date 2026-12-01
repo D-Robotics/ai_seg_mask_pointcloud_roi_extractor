@@ -1,0 +1,30 @@
+# ROS 2 / colcon 构建与运行产物
+/build/
+/install/
+/log/
+/devel/
+/outputs/
+
+# Python 缓存与测试产物
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# C/C++ 构建产物
+*.o
+*.so
+*.a
+compile_commands.json
+
+# 编辑器与操作系统文件
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+
+# 本地 AI 工具、聊天记录与附件
+/.deeptutor/
+/chat/
