@@ -6,24 +6,64 @@
 
 这是一个基于 **ROS 2 Humble** 的可组合组件，用于将上游深度图与 AI 分割结果进行严格时间戳同步，根据目标类别、置信度、检测框和语义分割掩码生成感兴趣区域（ROI），并对该区域进行提取或剔除。
 
-本仓库不负责双目深度估计或 AI 模型推理。正常模式下发布处理后的深度图；开启 `debug` 后，还会发布有效深度掩码和 XYZ 点云。
+本仓库不负责双目深度估计或 AI 模型推理。正常模式下发布处理后的深度图；开启 `debug` 后，还会发布有效深度掩码和 XYZ 点云。统一启动脚本还支持通过 Web 查看“上方左目 RGB、下方处理后伪彩色深度”的效果图。
 
-## 2. 依赖与安装
+## 2. 前置依赖与安装
 
-使用本功能包需要：
+### 2.1 TROS 前置模块
 
-- ROS 2 Humble；
-- [`ai_msgs`](https://github.com/D-Robotics/ai_msgs)，需与本功能包放在同一工作空间并先编译；
-- OpenCV 4、PCL；
-- RDK X5 编译环境或交叉编译工具链。
+板端运行依赖均由 **TROS Humble** 提供，无需分别克隆 `mipi_cam`、`hobot_stereonet` 或 `hobot_dnn` 等仓库。统一启动涉及以下包：
 
-在包含 `robot_dev_config` 的 RDK X5 工作空间根目录执行：
+```text
+mipi_cam
+hobot_stereonet
+dnn_node
+dnn_node_example
+hobot_codec
+websocket
+ai_msgs
+hobot_shm
+```
+
+加载 TROS 环境并检查包是否存在：
 
 ```bash
-# 先编译消息包
+source /opt/tros/humble/setup.bash
+
+for pkg in mipi_cam hobot_stereonet dnn_node dnn_node_example \
+  hobot_codec websocket ai_msgs hobot_shm; do
+  ros2 pkg prefix "$pkg"
+done
+```
+
+能够返回安装路径即表示该包可用。若缺少某个包，可使用同一 TROS 版本的安装包补齐，或在开发机的 TROS 源码工作空间根目录按需补编译并部署：
+
+```bash
+# 将 <package_name> 替换为实际缺失的包名
+bash ./robot_dev_config/build.sh -p X5 -s <package_name>
+```
+
+
+### 2.2 模型文件
+
+启动前确认以下模型存在：
+
+```bash
+ls -l /opt/hobot/model/x5/basic/yolov8_seg_640x640_nv12.bin
+ls -l /opt/tros/humble/share/hobot_stereonet/config/DStereoV2.4_int16.bin
+```
+
+若缺少 YOLOv8-Seg 模型，可从 [`hobot_model`](https://github.com/D-Robotics/hobot_model/tree/rdkx5) 的 **`rdkx5` 分支**补齐到上述路径。
+
+### 2.3 编译本功能包
+
+开发机需要 RDK X5 交叉编译环境。在包含 `robot_dev_config`、本功能包及其依赖的 X5 工作空间根目录执行：
+
+```bash
+# 若 ai_msgs 尚未编译，先编译消息包
 bash ./robot_dev_config/build.sh -p X5 -s ai_msgs
 
-# 再编译本功能包
+# 编译本功能包
 bash ./robot_dev_config/build.sh -p X5 -s ai_seg_mask_pointcloud_roi_extractor
 ```
 
@@ -31,40 +71,135 @@ bash ./robot_dev_config/build.sh -p X5 -s ai_seg_mask_pointcloud_roi_extractor
 
 ## 3. 使用方式
 
-完成编译后，先启动深度图与 AI 分割节点，然后执行：
+### 3.1 统一启动（推荐）
+
+在本功能包安装目录所在的工作空间执行：
 
 ```bash
-source install/setup.bash
-ros2 launch ai_seg_mask_pointcloud_roi_extractor ai_seg_mask_pointcloud_roi_extractor.py
+source /opt/tros/humble/setup.bash
+source install/local_setup.bash
+
+ros2 launch ai_seg_mask_pointcloud_roi_extractor \
+  ai_mask_bringup.launch.py \
+  use_extractor:=false debug:=true enable_web:=true
 ```
 
-自定义参数启动示例：
+该 Launch 会自动启动：
 
-```bash
-ros2 launch ai_seg_mask_pointcloud_roi_extractor ai_seg_mask_pointcloud_roi_extractor.py \
-  use_extractor:=true debug:=true log_level:=debug
+```text
+双 MIPI 相机
+  ├─ /image_left_raw ──> YOLOv8-Seg
+  └─ /image_combine_raw ──> StereoNet
+                              │
+                              ▼
+                           深度图
+YOLOv8-Seg + 深度图 ──> AI Mask
+                        ├─> 过滤深度图
+                        ├─> 有效深度掩码和点云
+                        └─> 伪彩色深度 → JPEG 编码 → WebSocket
 ```
 
-### 关键参数
 
-| 参数 | 默认值 | 作用 |
+### 3.2 关键启动参数
+
+| 参数 | 统一 Launch 默认值 | 作用 |
 |---|---|---|
-| `use_extractor` | `false` | `true`：仅保留 ROI，其他区域深度置零；`false`：剔除 ROI，将 ROI 内深度置零 |
-| `debug` | `false` | 是否生成并发布有效深度掩码和 XYZ 点云 |
-| `confidence_threshold_file_path` | `model_classes_config.yaml` | 目标类别及置信度配置文件，位于功能包的 `config/` 目录 |
-| `dilate_iter_num` | `1` | ROI 掩码的膨胀次数，数值越大，处理区域越大 |
-| `queue_size` | `10` | 深度图与 AI 分割结果的时间同步队列大小 |
-| `camera_width` / `camera_height` | `640` / `352` | 输入深度图尺寸；收到首帧 `CameraInfo` 后会更新为其中的尺寸 |
-| `min_depth` / `max_depth` | `0.0` / `5.0` 米 | 生成点云时使用的深度范围，不影响发布的深度图 |
-| `log_level` | `info` | 日志级别，可设置为 `debug`、`info`、`warn`、`error` |
+| `use_extractor` | `false` | `true`：仅保留 ROI；`false`：剔除 ROI |
+| `debug` | `true` | 发布有效深度掩码和 XYZ 点云，供 RViz 使用 |
+| `enable_web` | `true` | 启动伪彩色显示、JPEG 编码和 WebSocket |
+| `web_fps` | `10` | Web 图像最大输出帧率 |
+| `visual_max_depth` | `5.0` 米 | 伪彩色显示的最大深度 |
+| `camera_fps` | `30.0` | 双目相机帧率 |
+| `camera_device` | `default` | MIPI 相机设备或型号配置 |
+| `log_level` | `info` | 日志级别 |
+| `confidence_threshold_file_path` | `model_classes_config.yaml` | 目标类别及置信度配置文件 |
+| `dilate_iter_num` | `1` | ROI 掩码膨胀次数 |
+| `queue_size` | `10` | 深度图与 AI 结果同步队列大小 |
+| `min_depth` / `max_depth` | `0.0` / `5.0` 米 | 点云生成时的深度范围，不影响发布的深度图 |
 
-类别置信度配置示例：
+`use_extractor` 当前不是动态参数，切换提取/剔除模式时需要重启 Launch。
+
+### 3.3 目标类别与置信度
+
+编辑 `config/model_classes_config.yaml`：
 
 ```yaml
 person: 0.3
+bottle: 0.3
 ```
 
-表示保留置信度不低于 `0.3` 的 `person` 检测目标，并在语义掩码中选择对应类别。
+表示同时处理 `person` 和 `bottle`，置信度阈值均为 `0.3`。类别名称必须与 DNN 的类别列表一致。DNN 配置 `config/yolov8segworkconfig.json` 中的 `score_threshold` 也会提前过滤目标，调整灵敏度时应同时检查两处。
+
+### 3.4 Web 查看处理效果
+
+启动剔除模式：
+
+```bash
+ros2 launch ai_seg_mask_pointcloud_roi_extractor \
+  ai_mask_bringup.launch.py \
+  use_extractor:=false debug:=true enable_web:=true
+```
+
+启动提取模式：
+
+```bash
+ros2 launch ai_seg_mask_pointcloud_roi_extractor \
+  ai_mask_bringup.launch.py \
+  use_extractor:=true debug:=true enable_web:=true
+```
+
+统一启动后，在浏览器访问：
+
+```text
+http://<板端IP>:8000
+```
+
+页面显示：
+
+- 上方：左目 RGB 图像；
+- 下方：AI Mask 处理后的伪彩色深度；
+- 近距离偏红、远距离偏蓝，零深度及无效区域为黑色；
+- 提取模式：下方仅 ROI 有伪彩色；
+- 剔除模式：下方 ROI 为黑色。
+
+#### 剔除模式效果图
+
+下方杯子 ROI 的深度被置零并显示为黑色，其他区域保留：
+
+![剔除模式效果图](image/README/roi_removal.png)
+
+#### 提取模式效果图
+
+下方仅保留杯子 ROI 的伪彩色深度，其他区域均为黑色：
+
+![提取模式效果图](image/README/roi_extraction.png)
+
+### 3.5 开发机 RViz
+
+确保开发机与板端的 ROS 2 网络和 `ROS_DOMAIN_ID` 一致，然后执行：
+
+```bash
+source /opt/ros/humble/setup.bash
+rviz2 -d <本仓库目录>/config/ai_mask.rviz
+```
+
+RViz 配置包含 `/filtered_depth_img`、`/filtered_depth_mask` 和 `/filtered_depth_cloud`，Fixed Frame 为 `camera_optical_frame`。
+
+#### RViz 效果图
+
+下图为剔除模式：左侧有效深度掩码和过滤深度图中的杯子 ROI 为黑色，右侧点云在对应位置形成空洞。
+
+![RViz 剔除模式效果图](image/README/rviz_roi_removal.png)
+
+### 3.6 仅启动 AI Mask
+
+若上游深度和 AI 分割节点已经运行，可单独启动本组件：
+
+```bash
+source /opt/tros/humble/setup.bash
+source install/local_setup.bash
+ros2 launch ai_seg_mask_pointcloud_roi_extractor ai_seg_mask_pointcloud_roi_extractor.py
+```
 
 ## 4. 系统输入与输出
 
@@ -86,8 +221,10 @@ person: 0.3
 | 处理后的深度图 | `/filtered_depth_img` | `sensor_msgs/msg/Image` | 每帧处理成功后发布 |
 | 有效深度掩码 | `/filtered_depth_mask` | `sensor_msgs/msg/Image` | 仅 `debug=true`；非零深度为 `255`，零深度为 `0` |
 | XYZ 点云 | `/filtered_depth_cloud` | `sensor_msgs/msg/PointCloud2` | 仅 `debug=true`；根据有效深度和相机内参生成 |
+| RGB + 伪彩色深度图 | `/ai_mask/depth_visual` | `sensor_msgs/msg/Image` | 统一 Launch 且 `enable_web=true` |
+| JPEG 深度效果图 | `/ai_mask/depth_jpeg` | `sensor_msgs/msg/CompressedImage` | 统一 Launch 且 `enable_web=true` |
 
-输出消息沿用输入深度图的时间戳和 `frame_id`。
+核心输出消息沿用输入深度图的时间戳和 `frame_id`。
 
 ## 5. 简化数据流程图
 
@@ -136,11 +273,13 @@ ros2 topic hz /filtered_depth_img
 ros2 param get /seg_mask use_extractor
 ```
 
-开启 `debug` 后，可以进一步检查调试输出：
+检查 RViz 和 Web 输出：
 
 ```bash
 ros2 topic hz /filtered_depth_mask
 ros2 topic hz /filtered_depth_cloud
+ros2 topic hz /ai_mask/depth_visual
+ros2 topic hz /ai_mask/depth_jpeg
 ```
 
 当深度图与 AI 分割结果正常同步时，`/filtered_depth_img` 应持续发布。如果自定义了输出话题，请将上述命令中的话题名替换为实际名称。
@@ -151,6 +290,7 @@ ros2 topic hz /filtered_depth_cloud
 - 两路消息采用严格时间戳同步，时间戳不一致时不会进入后续处理。
 - 当前节点不执行图像畸变校正或 TF 坐标变换。
 - 有效深度掩码和 XYZ 点云属于调试输出，仅在 `debug=true` 时发布。
+- Web 伪彩色图仅用于显示，不替代算法使用的原始 `mono16` 深度图。
 
 ## 8. 许可证
 

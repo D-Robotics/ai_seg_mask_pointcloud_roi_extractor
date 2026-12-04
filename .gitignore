@@ -28,3 +28,5 @@ compile_commands.json
 # 本地 AI 工具、聊天记录与附件
 /.deeptutor/
 /chat/
+/diagrams/
+/CLAUDE.md

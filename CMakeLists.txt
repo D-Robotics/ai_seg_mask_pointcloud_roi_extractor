@@ -47,6 +47,11 @@ add_library(${PROJECT_NAME}_component SHARED
   ${SOURCE_FILES1}
 )
 
+# AI Mask 的 RGB + 伪彩色深度可视化节点
+add_executable(ai_mask_depth_visualizer
+  src/depth_visualizer.cpp
+)
+
 # 目标包含目录（仅保留必要路径）
 target_include_directories(${PROJECT_NAME}_component
   PRIVATE
@@ -78,6 +83,14 @@ target_link_libraries(${PROJECT_NAME}_component
   Eigen3::Eigen
 )
 
+ament_target_dependencies(ai_mask_depth_visualizer
+  rclcpp
+  cv_bridge
+  sensor_msgs
+)
+target_include_directories(ai_mask_depth_visualizer SYSTEM PRIVATE ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(ai_mask_depth_visualizer ${OpenCV_LIBRARIES})
+
 # ========== 注册组件（核心功能保留） ==========
 rclcpp_components_register_nodes(${PROJECT_NAME}_component
   PLUGIN "seg_mask_roi_extractor::AISegMaskPointCloudROIExtractor"
@@ -94,9 +107,14 @@ ament_export_dependencies(rosidl_default_runtime)
 #   RUNTIME DESTINATION bin
 # )
 
-install(TARGETS 
+install(TARGETS
   ${PROJECT_NAME}_component
   DESTINATION lib/
+)
+
+install(TARGETS
+  ai_mask_depth_visualizer
+  DESTINATION lib/${PROJECT_NAME}
 )
 
 install(DIRECTORY include/
