@@ -12,29 +12,131 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <algorithm>
+
 #include "ai_seg_mask_pointcloud_roi_extractor/ai_seg_mask_pointcloud_roi_extractor.hpp"
 
 namespace seg_mask_roi_extractor
 {
-    void AISegMaskPointCloudROIExtractor::parserDepthMaskCallback(const sensor_msgs::msg::Image::ConstSharedPtr &depth_msg, 
+    void AISegMaskPointCloudROIExtractor::colorImageCallback(
+        const sensor_msgs::msg::Image::SharedPtr msg)
+    {
+        if (!msg)
+        {
+            return;
+        }
+        constexpr size_t max_color_frames = 60;
+        std::lock_guard<std::mutex> lock(color_mutex_);
+        color_buffer_.push_back(msg);
+        while (color_buffer_.size() > max_color_frames)
+        {
+            color_buffer_.pop_front();
+        }
+    }
+
+    void AISegMaskPointCloudROIExtractor::getColorImage(
+        const std_msgs::msg::Header &header, cv::Mat &color_img)
+    {
+        color_img.release();
+        initializeColorSubscriber();
+
+        sensor_msgs::msg::Image::SharedPtr color_msg;
+        double image_delta = std::numeric_limits<double>::infinity();
+        {
+            std::lock_guard<std::mutex> lock(color_mutex_);
+            for (const auto &candidate : color_buffer_)
+            {
+                const double delta = std::abs(
+                    (rclcpp::Time(header.stamp) -
+                     rclcpp::Time(candidate->header.stamp)).seconds());
+                if (delta < image_delta)
+                {
+                    image_delta = delta;
+                    color_msg = candidate;
+                }
+            }
+        }
+
+        if (!color_msg || image_delta > 0.1)
+        {
+            RCLCPP_WARN_THROTTLE(
+                get_logger(), *get_clock(), 3000,
+                "No color frame within 0.1 s of the depth image; RGB outputs are skipped and point clouds use white");
+            return;
+        }
+
+        try
+        {
+            if (color_msg->encoding == "nv12")
+            {
+                const size_t expected =
+                    static_cast<size_t>(color_msg->step) * color_msg->height * 3 / 2;
+                if (color_msg->step < color_msg->width || color_msg->data.size() < expected)
+                {
+                    RCLCPP_ERROR_THROTTLE(
+                        get_logger(), *get_clock(), 3000, "Invalid NV12 image layout");
+                    return;
+                }
+                cv::Mat nv12(
+                    static_cast<int>(color_msg->height * 3 / 2),
+                    static_cast<int>(color_msg->width), CV_8UC1,
+                    const_cast<uint8_t *>(color_msg->data.data()), color_msg->step);
+                cv::cvtColor(nv12, color_img, cv::COLOR_YUV2BGR_NV12);
+            }
+            else if (color_msg->encoding == sensor_msgs::image_encodings::BGR8 ||
+                     color_msg->encoding == sensor_msgs::image_encodings::RGB8)
+            {
+                color_img = cv_bridge::toCvCopy(
+                    color_msg, sensor_msgs::image_encodings::BGR8)->image;
+            }
+            else
+            {
+                RCLCPP_ERROR_THROTTLE(
+                    get_logger(), *get_clock(), 3000,
+                    "Unsupported color encoding: %s (expected nv12, bgr8 or rgb8)",
+                    color_msg->encoding.c_str());
+            }
+        }
+        catch (const cv::Exception &e)
+        {
+            RCLCPP_ERROR_THROTTLE(
+                get_logger(), *get_clock(), 3000, "Color conversion failed: %s", e.what());
+            color_img.release();
+        }
+        catch (const cv_bridge::Exception &e)
+        {
+            RCLCPP_ERROR_THROTTLE(
+                get_logger(), *get_clock(), 3000, "cv_bridge failed: %s", e.what());
+            color_img.release();
+        }
+    }
+
+    void AISegMaskPointCloudROIExtractor::parserDepthMaskCallback(const sensor_msgs::msg::Image::ConstSharedPtr &depth_msg,
                                                       const ai_msgs::msg::PerceptionTargets::ConstSharedPtr &detect_info_msg)
     {
+        const auto callback_start = std::chrono::steady_clock::now();
+
         // Check if messages are valid
-        if (!depth_msg || !detect_info_msg) 
+        if (!depth_msg || !detect_info_msg)
         {
             RCLCPP_ERROR(get_logger(), "Invalid depth or detect info message received !");
+            return;
+        }
+        if (!params_->enable_removal && !params_->enable_extraction)
+        {
             return;
         }
 
         RUN_AND_TIMING_PREFIX(
             "DEPTH_MASK_Callback",
             params_->time_debug,
-            parserDepthMask(depth_msg, detect_info_msg));
+            parserDepthMask(depth_msg, detect_info_msg, callback_start));
     }
-   
-    
-    void AISegMaskPointCloudROIExtractor::parserDepthMask(const sensor_msgs::msg::Image::ConstSharedPtr &depth_msg, 
-                                                        const ai_msgs::msg::PerceptionTargets::ConstSharedPtr &detect_info_msg)
+
+
+    void AISegMaskPointCloudROIExtractor::parserDepthMask(const sensor_msgs::msg::Image::ConstSharedPtr &depth_msg,
+                                                        const ai_msgs::msg::PerceptionTargets::ConstSharedPtr &detect_info_msg,
+                                                        const std::chrono::steady_clock::time_point callback_start)
     {
         // ===================Check if messages are valid============================
         if (!depth_msg || !detect_info_msg) 
@@ -111,51 +213,167 @@ namespace seg_mask_roi_extractor
             return;
         }
 
-        // ===================Filter out areas of no interest==============================
-        RUN_AND_TIMING_PREFIX("SET_DEPTH_ZERO_BY_MASK", 
-                            params_->time_debug, 
-                            setDepthZeroByMask(mask_img, depth_img));
-        
-        RUN_AND_TIMING_PREFIX("PUBLIC_FILTERED_DEPTH", 
-            params_->time_debug, 
-            pubImage(time_stamp, frame_id, depth_img, filtered_depth_pub_));
+        // 剔除和提取共享原始 ROI，但分别执行形态学和处理链。
+        // 剔除以深度图为正常输出终点，debug=true 时额外生成调试点云；
+        // 提取始终生成点云，并以点云发布作为处理终点。
+        const cv::Mat kernel = cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(3, 3));
+        cv::Mat removal_mask;
+        cv::Mat extraction_mask;
+        cv::Mat color_img;
+        bool color_requested = false;
 
-        if(params_->debug)
+        const bool need_rgb_visualization = params_->enable_rgb_visualization &&
+            ((segmentation_rgb_pub_ && segmentation_rgb_pub_->get_subscription_count() > 0) ||
+             (params_->enable_removal && roi_removal_rgb_pub_ &&
+              roi_removal_rgb_pub_->get_subscription_count() > 0) ||
+             (params_->enable_extraction && roi_extraction_rgb_pub_ &&
+              roi_extraction_rgb_pub_->get_subscription_count() > 0));
+
+        if (params_->enable_removal)
         {
-            // ================Obtain the mask of the depth map===============
-            cv::Mat depth_mask;
-            bool generate_mask_status;
-            RUN_AND_TIMING_PREFIX("GENERATE_MASK_BY_DEPTH", 
-                                params_->time_debug, 
-                                generate_mask_status = generateMaskByDepth(depth_img, depth_mask));
-            if (!generate_mask_status)
+            RUN_AND_TIMING_PREFIX("DILATE_ROI_MASK",
+                                params_->time_debug,
+                                cv::dilate(mask_img, removal_mask, kernel,
+                                           cv::Point(-1, -1), params_->dilate_iter_num));
+
+            cv::Mat removal_depth = depth_img.clone();
+            bool removal_status;
+            RUN_AND_TIMING_PREFIX("APPLY_DEPTH_MASK_REMOVAL",
+                                params_->time_debug,
+                                removal_status = applyDepthMask(removal_mask, removal_depth, false));
+            if (!removal_status)
             {
-                RCLCPP_ERROR(get_logger(), "Failed to obtain the mask of the depth map !");
-                return;
+                RCLCPP_ERROR(get_logger(), "Failed to apply ROI removal mask to the depth image");
             }
-
-            RUN_AND_TIMING_PREFIX("PUBLIC_FILTERED_DEPTH_MASK", 
-                params_->time_debug, 
-                pubImage(time_stamp, frame_id, depth_mask, filtered_depth_mask_pub_));
-
-
-            // ================Depth Map to Point Cloud===========================
-            pcl::PointCloud<pcl::PointXYZ>::Ptr cloud(new pcl::PointCloud<pcl::PointXYZ>);
-            cv::Mat mask_label = cv::Mat::zeros(depth_img.size(), CV_8UC1);
-            bool generate_point_cloud; 
-            RUN_AND_TIMING_PREFIX("CONVERT_DEPTH_TO_POINT_CLOUD", 
-                            params_->time_debug, 
-                            generate_point_cloud = convertDepthToPointcloud(depth_img, mask_label, cloud));
-
-            if(!generate_point_cloud)
+            else
             {
-                RCLCPP_ERROR(get_logger(), "Depth map to point cloud conversion failed !");
-                return;
-            }
+                RUN_AND_TIMING_PREFIX("PUBLIC_FILTERED_DEPTH_REMOVAL",
+                    params_->time_debug,
+                    pubImage(time_stamp, frame_id, removal_depth, filtered_depth_pub_));
 
-            RUN_AND_TIMING_PREFIX("PUBLIC_FILTERED_POINT_CLOUD", 
-                            params_->time_debug, 
-                            pubPointCloud(cloud, frame_id, time_stamp, filtered_cloud_pub_));
+                // 剔除指标只覆盖同步回调入口到剔除深度图发布完成，
+                // 不包含后续 debug 点云和 RGB 渲染。
+                const auto removal_depth_published = std::chrono::steady_clock::now();
+                std_msgs::msg::Float64 latency_message;
+                latency_message.data = std::chrono::duration<double, std::milli>(
+                    removal_depth_published - callback_start).count();
+                removal_latency_pub_->publish(latency_message);
+
+                if (params_->debug)
+                {
+                    cv::Mat depth_mask;
+                    bool generate_mask_status;
+                    RUN_AND_TIMING_PREFIX("GENERATE_MASK_BY_DEPTH",
+                                        params_->time_debug,
+                                        generate_mask_status = generateMaskByDepth(removal_depth, depth_mask));
+                    if (generate_mask_status)
+                    {
+                        RUN_AND_TIMING_PREFIX("PUBLIC_FILTERED_DEPTH_MASK",
+                            params_->time_debug,
+                            pubImage(time_stamp, frame_id, depth_mask, filtered_depth_mask_pub_));
+                    }
+                    else
+                    {
+                        RCLCPP_ERROR(get_logger(), "Failed to obtain the mask of the removal depth map");
+                    }
+
+                    color_requested = true;
+                    RUN_AND_TIMING_PREFIX("GET_POINT_CLOUD_COLOR",
+                                    params_->time_debug,
+                                    getColorImage(depth_msg->header, color_img));
+                    cv::Mat mask_label = cv::Mat::zeros(mask_img.size(), CV_8UC1);
+                    pcl::PointCloud<pcl::PointXYZRGB>::Ptr removal_cloud(
+                        new pcl::PointCloud<pcl::PointXYZRGB>);
+                    bool generate_removal_cloud;
+                    RUN_AND_TIMING_PREFIX("CONVERT_DEPTH_TO_POINT_CLOUD_REMOVAL",
+                                    params_->time_debug,
+                                    generate_removal_cloud = convertDepthToPointcloud(
+                                        removal_depth, mask_label, color_img, removal_cloud));
+                    if (generate_removal_cloud)
+                    {
+                        RUN_AND_TIMING_PREFIX("PUBLIC_FILTERED_POINT_CLOUD_REMOVAL",
+                                    params_->time_debug,
+                                    pubPointCloud(removal_cloud, frame_id, time_stamp, filtered_cloud_pub_));
+                    }
+                    else
+                    {
+                        RCLCPP_ERROR(get_logger(), "Removal depth to point cloud conversion failed");
+                    }
+                }
+            }
+        }
+
+        if (params_->enable_extraction)
+        {
+            const int erode_iterations = std::max(0, params_->erode_iter_num);
+            RUN_AND_TIMING_PREFIX("ERODE_ROI_MASK",
+                                params_->time_debug,
+                                cv::erode(mask_img, extraction_mask, kernel,
+                                          cv::Point(-1, -1), erode_iterations));
+
+            cv::Mat extraction_depth = depth_img.clone();
+            bool extraction_status;
+            RUN_AND_TIMING_PREFIX("APPLY_DEPTH_MASK_EXTRACTION",
+                                params_->time_debug,
+                                extraction_status = applyDepthMask(extraction_mask, extraction_depth, true));
+            if (!extraction_status)
+            {
+                RCLCPP_ERROR(get_logger(), "Failed to apply ROI extraction mask to the depth image");
+            }
+            else
+            {
+                RUN_AND_TIMING_PREFIX("PUBLIC_FILTERED_DEPTH_EXTRACTION",
+                    params_->time_debug,
+                    pubImage(time_stamp, frame_id, extraction_depth, filtered_depth_extraction_pub_));
+
+                if (!color_requested)
+                {
+                    color_requested = true;
+                    RUN_AND_TIMING_PREFIX("GET_POINT_CLOUD_COLOR",
+                                    params_->time_debug,
+                                    getColorImage(depth_msg->header, color_img));
+                }
+                cv::Mat mask_label = cv::Mat::zeros(mask_img.size(), CV_8UC1);
+                pcl::PointCloud<pcl::PointXYZRGB>::Ptr extraction_cloud(
+                    new pcl::PointCloud<pcl::PointXYZRGB>);
+                bool generate_extraction_cloud;
+                RUN_AND_TIMING_PREFIX("CONVERT_DEPTH_TO_POINT_CLOUD_EXTRACTION",
+                                params_->time_debug,
+                                generate_extraction_cloud = convertDepthToPointcloud(
+                                    extraction_depth, mask_label, color_img, extraction_cloud));
+                if (generate_extraction_cloud)
+                {
+                    RUN_AND_TIMING_PREFIX("PUBLIC_FILTERED_POINT_CLOUD_EXTRACTION",
+                                params_->time_debug,
+                                pubPointCloud(extraction_cloud, frame_id, time_stamp,
+                                              filtered_cloud_extraction_pub_));
+
+                    // 提取指标的终点是提取点云完成 publish 调用。
+                    const auto extraction_cloud_published = std::chrono::steady_clock::now();
+                    std_msgs::msg::Float64 latency_message;
+                    latency_message.data = std::chrono::duration<double, std::milli>(
+                        extraction_cloud_published - callback_start).count();
+                    extraction_latency_pub_->publish(latency_message);
+                }
+                else
+                {
+                    RCLCPP_ERROR(get_logger(), "Extraction depth to point cloud conversion failed");
+                }
+            }
+        }
+
+        if (need_rgb_visualization)
+        {
+            if (!color_requested)
+            {
+                getColorImage(depth_msg->header, color_img);
+            }
+            if (!color_img.empty())
+            {
+                publishRgbVisualizations(
+                    *detect_info_msg, color_img, removal_mask, extraction_mask,
+                    depth_msg->header);
+            }
         }
         return;
     }
@@ -395,9 +613,11 @@ namespace seg_mask_roi_extractor
         return class_names_id_;
     }
 
-    bool AISegMaskPointCloudROIExtractor::convertDepthToPointcloud(const cv::Mat& depth,
-                                        const cv::Mat &mask,
-                                        pcl::PointCloud<pcl::PointXYZ>::Ptr &cloud)
+    bool AISegMaskPointCloudROIExtractor::convertDepthToPointcloud(
+        const cv::Mat &depth,
+        const cv::Mat &mask,
+        const cv::Mat &color,
+        pcl::PointCloud<pcl::PointXYZRGB>::Ptr &cloud)
     {
         if (depth.size() != mask.size())
         {
@@ -405,9 +625,8 @@ namespace seg_mask_roi_extractor
             return false;
         }
 
-        // Check if camera info is available
         auto camera_info = getCameraInfo();
-        if (!camera_info) 
+        if (!camera_info)
         {
             RCLCPP_WARN(get_logger(), "Camera info not available, cannot convert to point cloud");
             return false;
@@ -415,52 +634,76 @@ namespace seg_mask_roi_extractor
 
         if (!cloud)
         {
-            cloud.reset(new pcl::PointCloud<pcl::PointXYZ>);
+            cloud.reset(new pcl::PointCloud<pcl::PointXYZRGB>);
         }
         cloud->clear();
-    
-        try 
+        cloud->points.reserve(depth.total());
+
+        bool has_color = !color.empty();
+        if (has_color && (color.size() != depth.size() || color.type() != CV_8UC3))
         {
-            // Get camera intrinsic parameters
-            double fx = camera_info->k[0];  // focal length x
-            double fy = camera_info->k[4];  // focal length y
-            double cx = camera_info->k[2];  // principal point x
-            double cy = camera_info->k[5];  // principal point y
-            
-            // Convert depth image to 3D points
-            for (int v = 0; v < depth.rows; ++v) 
+            RCLCPP_WARN_THROTTLE(
+                get_logger(), *get_clock(), 3000,
+                "Color image must be 8UC3 and match the depth size; publishing white points");
+            has_color = false;
+        }
+
+        try
+        {
+            const double fx = camera_info->k[0];
+            const double fy = camera_info->k[4];
+            const double cx = camera_info->k[2];
+            const double cy = camera_info->k[5];
+
+            for (int v = 0; v < depth.rows; ++v)
             {
-                for (int u = 0; u < depth.cols; ++u) 
+                const uint16_t *depth_row = depth.ptr<uint16_t>(v);
+                const uchar *mask_row = mask.ptr<uchar>(v);
+                const cv::Vec3b *color_row =
+                    has_color ? color.ptr<cv::Vec3b>(v) : nullptr;
+
+                for (int u = 0; u < depth.cols; ++u)
                 {
-                    if (mask.at<uchar>(v, u) == 255) continue;
-                    
-                    float depth_value = depth.at<uint16_t>(v, u) * DEPTH_SACLAE;
-                    
-                    // Skip invalid depth values
-                    if (depth_value <= params_->min_depth || depth_value > params_->max_depth || std::isnan(depth_value) || std::isinf(depth_value)) 
+                    if (mask_row[u] == 255)
                     {
                         continue;
                     }
-                    
-                    // Calculate 3D point
-                    float x = (static_cast<float>(u) - cx) * depth_value / fx;
-                    float y = (static_cast<float>(v) - cy) * depth_value / fy;
-                    
-                    pcl::PointXYZ point;
-                    point.z = depth_value;
-                    point.y = y;
-                    point.x = x;
 
+                    const float depth_value = depth_row[u] * DEPTH_SACLAE;
+                    if (depth_value <= params_->min_depth ||
+                        depth_value > params_->max_depth ||
+                        std::isnan(depth_value) || std::isinf(depth_value))
+                    {
+                        continue;
+                    }
+
+                    pcl::PointXYZRGB point;
+                    point.x = (static_cast<float>(u) - cx) * depth_value / fx;
+                    point.y = (static_cast<float>(v) - cy) * depth_value / fy;
+                    point.z = depth_value;
+                    point.a = 255;
+                    if (color_row)
+                    {
+                        const cv::Vec3b &bgr = color_row[u];
+                        point.r = bgr[2];
+                        point.g = bgr[1];
+                        point.b = bgr[0];
+                    }
+                    else
+                    {
+                        point.r = 255;
+                        point.g = 255;
+                        point.b = 255;
+                    }
                     cloud->push_back(point);
                 }
             }
 
-            // Set point cloud metadata
             cloud->width = cloud->size();
             cloud->height = 1;
             cloud->is_dense = false;
         }
-        catch (const std::exception& e) 
+        catch (const std::exception &e)
         {
             RCLCPP_ERROR(get_logger(), "Error converting depth to point cloud: %s", e.what());
             return false;
@@ -469,17 +712,14 @@ namespace seg_mask_roi_extractor
         return true;
     }
 
-    bool AISegMaskPointCloudROIExtractor::setDepthZeroByMask(const cv::Mat &mask, cv::Mat &depth_img) 
+    bool AISegMaskPointCloudROIExtractor::applyDepthMask(
+        const cv::Mat &mask, cv::Mat &depth_img, bool extract_roi)
     {
-        if (mask.empty() || depth_img.empty()) 
+        if (mask.empty() || depth_img.empty())
         {
             RCLCPP_ERROR(get_logger(), "Mask or depth_img is empty!");
             return false;
         }
-
-        // Dilate the mask
-        cv::Mat kernel = cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(3, 3));
-        cv::dilate(mask, mask, kernel, cv::Point(-1,-1), params_->dilate_iter_num);
 
         if (mask.size() != depth_img.size()) 
         {
@@ -506,14 +746,14 @@ namespace seg_mask_roi_extractor
             const uchar* mask_data = mask.data;
             // Bytes per row (adapted to continuous/discontinuous matrix)
             const size_t mask_step = mask.step; 
-            const bool use_extractor = params_->use_extractor;
+            const bool extract = extract_roi;
 
             auto set_depth_zero = [&](auto& depth_pixel, const int* pos) 
             {
                 const size_t row = static_cast<size_t>(pos[0]); 
                 const size_t col = static_cast<size_t>(pos[1]); 
                 const uchar mask_pixel = mask_data[row * mask_step + col]; 
-                const bool need_set_zero = use_extractor ? (mask_pixel != 255) : (mask_pixel == 255);
+                const bool need_set_zero = extract ? (mask_pixel != 255) : (mask_pixel == 255);
                 if (need_set_zero) 
                 {
                     depth_pixel = 0; 
@@ -531,13 +771,13 @@ namespace seg_mask_roi_extractor
         }
         catch (const cv::Exception& e) 
         {
-            RCLCPP_ERROR(get_logger(), "Exception in setDepthZeroByMask: %s", e.what());
+            RCLCPP_ERROR(get_logger(), "Exception in applyDepthMask: %s", e.what());
             return false;
         }
 
-        RCLCPP_DEBUG(get_logger(), "setDepthZeroByMask success! Depth type: %s, use_extractor: %s",
+        RCLCPP_DEBUG(get_logger(), "applyDepthMask success! Depth type: %s, extract_roi: %s",
                     (depth_type == CV_32FC1 ? "CV_32FC1" : "CV_16UC1"),
-                    (params_->use_extractor ? "true" : "false"));
+                    (extract_roi ? "true" : "false"));
         return true;
     }
 

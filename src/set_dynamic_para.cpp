@@ -94,6 +94,13 @@ namespace seg_mask_roi_extractor
                 params_->debug = param.as_bool();
                 RCLCPP_INFO(get_logger(), "debug updated to: %s", params_->debug ? "true" : "false");
             }
+            else if (param.get_name() == "enable_rgb_visualization")
+            {
+                params_->enable_rgb_visualization = param.as_bool();
+                RCLCPP_INFO(
+                    get_logger(), "RGB visualization updated to: %s",
+                    params_->enable_rgb_visualization ? "true" : "false");
+            }
             else if (param.get_name() == "topic_check")
             {
                 RCLCPP_INFO(get_logger(), "Start check topic");

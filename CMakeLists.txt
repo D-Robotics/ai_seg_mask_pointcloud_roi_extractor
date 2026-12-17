@@ -22,6 +22,7 @@ find_package(rclcpp REQUIRED)
 find_package(cv_bridge REQUIRED)
 find_package(rclcpp_components REQUIRED)
 find_package(sensor_msgs REQUIRED)
+find_package(std_msgs REQUIRED)
 find_package(pcl_conversions REQUIRED)
 find_package(message_filters REQUIRED)
 find_package(ai_msgs REQUIRED)  # 自定义消息依赖
@@ -34,6 +35,7 @@ find_package(Eigen3 REQUIRED)
 
 set(SOURCE_FILES1 
   src/callback.cpp
+  src/rgb_visualizer.cpp
   src/publish.cpp
   src/set_dynamic_para.cpp
   src/time_stamp.cpp
@@ -45,6 +47,11 @@ set(SOURCE_FILES1
 add_library(${PROJECT_NAME}_component SHARED
   src/ai_seg_mask_pointcloud_roi_extractor.cpp
   ${SOURCE_FILES1}
+)
+
+# AI Mask 的 RGB + 伪彩色深度可视化节点
+add_executable(ai_mask_depth_visualizer
+  src/depth_visualizer.cpp
 )
 
 # 目标包含目录（仅保留必要路径）
@@ -65,6 +72,7 @@ ament_target_dependencies(${PROJECT_NAME}_component
   cv_bridge
   rclcpp_components
   sensor_msgs
+  std_msgs
   pcl_conversions
   message_filters
   ai_msgs
@@ -77,6 +85,14 @@ target_link_libraries(${PROJECT_NAME}_component
   yaml-cpp
   Eigen3::Eigen
 )
+
+ament_target_dependencies(ai_mask_depth_visualizer
+  rclcpp
+  cv_bridge
+  sensor_msgs
+)
+target_include_directories(ai_mask_depth_visualizer SYSTEM PRIVATE ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(ai_mask_depth_visualizer ${OpenCV_LIBRARIES})
 
 # ========== 注册组件（核心功能保留） ==========
 rclcpp_components_register_nodes(${PROJECT_NAME}_component
@@ -94,9 +110,14 @@ ament_export_dependencies(rosidl_default_runtime)
 #   RUNTIME DESTINATION bin
 # )
 
-install(TARGETS 
+install(TARGETS
   ${PROJECT_NAME}_component
   DESTINATION lib/
+)
+
+install(TARGETS
+  ai_mask_depth_visualizer
+  DESTINATION lib/${PROJECT_NAME}
 )
 
 install(DIRECTORY include/
