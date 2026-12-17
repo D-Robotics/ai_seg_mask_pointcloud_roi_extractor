@@ -8,6 +8,30 @@ seg_mask:
       range: []
       unit: ""
 
+    enable_removal:
+      description: "是否启用 ROI 剔除；始终发布剔除深度图，debug=true 时额外发布剔除点云"
+      description_en: "Enable ROI removal; always publish removal depth and publish its debug cloud only when debug=true"
+      type: "bool"
+      default_value: "true"
+      range: []
+      unit: ""
+
+    enable_extraction:
+      description: "是否启用 ROI 提取；发布提取深度图并以提取点云作为处理终点"
+      description_en: "Enable ROI extraction; publish extraction depth and always produce the extraction cloud as the pipeline endpoint"
+      type: "bool"
+      default_value: "true"
+      range: []
+      unit: ""
+
+    enable_rgb_visualization:
+      description: "是否启用按需 RGB 渲染；开启后仍要求对应话题有订阅者"
+      description_en: "Enable on-demand RGB rendering; each output also requires an active subscriber"
+      type: "bool"
+      default_value: "false"
+      range: []
+      unit: ""
+
     time_debug:
       description: "Check the time of each module"
       description_en: "Debug mode"
@@ -73,18 +97,74 @@ seg_mask:
       unit: ""
 
     filtered_depth_topic:
-      description: "过滤后的深度图mask话题名称"
-      description_en: "Filtered depth mask image topic name"
+      description: "剔除 ROI 后的深度图话题"
+      description_en: "Depth image topic with the ROI removed"
       type: "string"
       default_value: "/filtered_depth_img"
       range: []
       unit: ""
 
+    filtered_depth_extraction_topic:
+      description: "仅保留 ROI 的提取深度图话题"
+      description_en: "Depth image topic containing only the extracted ROI"
+      type: "string"
+      default_value: "/filtered_depth_img_extraction"
+      range: []
+      unit: ""
+
     filtered_cloud_topic:
-      description: "过滤后的点云话题名称"
-      description_en: "Filtered point cloud topic name"
+      description: "剔除 ROI 后的点云话题"
+      description_en: "Point cloud topic with the ROI removed"
       type: "string"
       default_value: "/filtered_depth_cloud"
+      range: []
+      unit: ""
+
+    filtered_cloud_extraction_topic:
+      description: "仅保留 ROI 的提取点云话题"
+      description_en: "Point cloud topic containing only the extracted ROI"
+      type: "string"
+      default_value: "/filtered_depth_cloud_extraction"
+      range: []
+      unit: ""
+
+    segmentation_rgb_topic:
+      description: "左目 RGB 上的 YOLO 检测框和完整分割结果话题"
+      description_en: "RGB topic with YOLO boxes and full segmentation results on the left image"
+      type: "string"
+      default_value: "/ai_mask/segmentation_rgb"
+      range: []
+      unit: ""
+
+    roi_removal_rgb_topic:
+      description: "剔除结果 RGB 图，ROI 使用粉色标记"
+      description_en: "Removal RGB image with the removed ROI marked in pink"
+      type: "string"
+      default_value: "/ai_mask/roi_removal_rgb"
+      range: []
+      unit: ""
+
+    roi_extraction_rgb_topic:
+      description: "提取结果 RGB 图，被剔除的背景使用粉色标记"
+      description_en: "Extraction RGB image with the removed background marked in pink"
+      type: "string"
+      default_value: "/ai_mask/roi_extraction_rgb"
+      range: []
+      unit: ""
+
+    removal_latency_topic:
+      description: "AI Mask 同步回调入口到剔除深度图发布完成的耗时话题，单位毫秒"
+      description_en: "Latency from synchronized AI Mask callback entry to removal-depth publication, in ms"
+      type: "string"
+      default_value: "/ai_mask/removal_latency_ms"
+      range: []
+      unit: ""
+
+    extraction_latency_topic:
+      description: "AI Mask 同步回调入口到提取点云发布完成的耗时话题，单位毫秒"
+      description_en: "Latency from synchronized AI Mask callback entry to extraction-cloud publication, in ms"
+      type: "string"
+      default_value: "/ai_mask/extraction_latency_ms"
       range: []
       unit: ""
 
@@ -136,6 +216,14 @@ seg_mask:
       range: []
       unit: ""
 
+    erode_iter_num:
+      description: "ROI 提取掩码的腐蚀迭代次数，0 表示不腐蚀；不影响剔除结果"
+      description_en: "Number of ROI mask erosion iterations for extraction; 0 disables erosion. Does not affect removal"
+      type: "int"
+      default_value: "1"
+      range: []
+      unit: ""
+
     camera_width:
       description: "相机输出图片宽度"
       description_en: "Camera output image width"
@@ -158,12 +246,4 @@ seg_mask:
       type: "string"
       default_value: "info"
       range: ["debug", "info", "warn", "error"]
-      unit: ""
-  
-    use_extractor:
-      description: "是否进行感兴趣区域提取， true:=感兴趣区域提取, false:=感兴趣区域过滤"
-      description_en: "Whether to perform region of interest extraction, true:= region of interest extraction, false:= region of interest filtering"
-      type: "bool"
-      default_value: "false"
-      range: []
       unit: ""

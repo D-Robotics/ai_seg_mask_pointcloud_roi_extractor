@@ -57,7 +57,7 @@ namespace seg_mask_roi_extractor
         return;
     }
 
-    void AISegMaskPointCloudROIExtractor::pubPointCloud(const pcl::PointCloud<pcl::PointXYZ>::ConstPtr cloud,
+    void AISegMaskPointCloudROIExtractor::pubPointCloud(const pcl::PointCloud<pcl::PointXYZRGB>::ConstPtr cloud,
                                     std::string frame_id,
                                     double timestamp,
                                     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr publisher)

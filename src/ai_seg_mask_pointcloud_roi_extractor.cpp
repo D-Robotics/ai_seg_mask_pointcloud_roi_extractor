@@ -95,6 +95,23 @@ namespace seg_mask_roi_extractor
     }
 
 
+    void AISegMaskPointCloudROIExtractor::initializeColorSubscriber()
+    {
+        if (color_image_sub_ || params_->color_image_topic.empty())
+        {
+            return;
+        }
+        color_image_sub_ = create_subscription<sensor_msgs::msg::Image>(
+            params_->color_image_topic,
+            rclcpp::QoS(DEFAULT_QOS_DEPTH),
+            std::bind(&AISegMaskPointCloudROIExtractor::colorImageCallback,
+                      this, std::placeholders::_1));
+        RCLCPP_INFO(
+            get_logger(), "Point cloud color source: %s",
+            params_->color_image_topic.c_str());
+    }
+
+
     void AISegMaskPointCloudROIExtractor::initializeSubscriber()
     {
         RCLCPP_INFO(get_logger(), "Initialize Subscriber Start");
@@ -107,9 +124,14 @@ namespace seg_mask_roi_extractor
 
         // Create class info subscriber
         class_info_sub_ = create_subscription<ai_msgs::msg::PerceptionInfo>(
-                        params_->class_info_topic, 
-                        rclcpp::QoS(DEFAULT_QOS_DEPTH), 
+                        params_->class_info_topic,
+                        rclcpp::QoS(DEFAULT_QOS_DEPTH),
                         std::bind(&AISegMaskPointCloudROIExtractor::classInfoCallback, this, std::placeholders::_1));
+
+        if (params_->enable_extraction || (params_->debug && params_->enable_removal))
+        {
+            initializeColorSubscriber();
+        }
 
         // Create message filter subscribers for time synchronization
         RCLCPP_INFO(get_logger(), "Time synchronizer initialized with absolute time alignment");
@@ -140,11 +162,36 @@ namespace seg_mask_roi_extractor
 
         // Create publisher
         filtered_depth_pub_ = create_publisher<sensor_msgs::msg::Image>(
-            params_->filtered_depth_topic, 
+            params_->filtered_depth_topic,
             rclcpp::QoS(DEFAULT_QOS_PUB));
-        
+
+        filtered_depth_extraction_pub_ = create_publisher<sensor_msgs::msg::Image>(
+            params_->filtered_depth_extraction_topic,
+            rclcpp::QoS(DEFAULT_QOS_PUB));
+
         filtered_cloud_pub_ = create_publisher<sensor_msgs::msg::PointCloud2>(
             params_->filtered_cloud_topic, 1);
+
+        filtered_cloud_extraction_pub_ = create_publisher<sensor_msgs::msg::PointCloud2>(
+            params_->filtered_cloud_extraction_topic, 1);
+
+        segmentation_rgb_pub_ = create_publisher<sensor_msgs::msg::Image>(
+            params_->segmentation_rgb_topic,
+            rclcpp::QoS(DEFAULT_QOS_PUB));
+
+        roi_removal_rgb_pub_ = create_publisher<sensor_msgs::msg::Image>(
+            params_->roi_removal_rgb_topic,
+            rclcpp::QoS(DEFAULT_QOS_PUB));
+
+        roi_extraction_rgb_pub_ = create_publisher<sensor_msgs::msg::Image>(
+            params_->roi_extraction_rgb_topic,
+            rclcpp::QoS(DEFAULT_QOS_PUB));
+
+        removal_latency_pub_ = create_publisher<std_msgs::msg::Float64>(
+            params_->removal_latency_topic, rclcpp::QoS(100));
+
+        extraction_latency_pub_ = create_publisher<std_msgs::msg::Float64>(
+            params_->extraction_latency_topic, rclcpp::QoS(100));
 
         filtered_depth_mask_pub_ = create_publisher<sensor_msgs::msg::Image>(
             params_->filtered_mask_topic, 
@@ -210,6 +257,12 @@ namespace seg_mask_roi_extractor
                                                     params_->class_info_topic,
                                                     params_->depth_image_topic,
                                                     params_->detect_info_topic};
+        const bool need_color =
+            params_->enable_extraction || (params_->debug && params_->enable_removal);
+        if (need_color && !params_->color_image_topic.empty())
+        {
+            required_topics.push_back(params_->color_image_topic);
+        }
 
         int loop_count = 3;
         do {
