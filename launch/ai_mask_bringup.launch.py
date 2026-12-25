@@ -199,7 +199,7 @@ def generate_launch_description():
             "filtered_depth_topic": "/filtered_depth_img",
             "filtered_depth_extraction_topic": "/filtered_depth_img_extraction",
             "filtered_cloud_topic": "/filtered_depth_cloud",
-            "filtered_cloud_extraction_topic": "/filtered_depth_cloud_extraction",
+            "filtered_cloud_extraction_topic": "/roi/pointclouds",
             "segmentation_rgb_topic": "/ai_mask/segmentation_rgb",
             "roi_removal_rgb_topic": "/ai_mask/roi_removal_rgb",
             "roi_extraction_rgb_topic": "/ai_mask/roi_extraction_rgb",

@@ -74,5 +74,21 @@ namespace seg_mask_roi_extractor
         publisher->publish(ros_cloud);
         return;
     }
-    
+    void AISegMaskPointCloudROIExtractor::pubPointCloud(const pcl::PointCloud<PointXYZRGBSemantic>::ConstPtr cloud,
+                                    std::string frame_id,
+                                    double timestamp,
+                                    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr publisher)
+    {
+        if (!cloud || !publisher)
+        {
+            RCLCPP_ERROR(get_logger(), "Invalid semantic point cloud data or publisher for publishing!");
+            return;
+        }
+        sensor_msgs::msg::PointCloud2 ros_cloud;
+        pcl::toROSMsg(*cloud, ros_cloud);
+        ros_cloud.header.frame_id = frame_id;
+        ros_cloud.header.stamp = timeStampDoubleToTime(timestamp);
+        publisher->publish(ros_cloud);
+    }
+
 } // namespace seg_mask_roi_extractor

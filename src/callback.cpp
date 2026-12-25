@@ -202,11 +202,16 @@ namespace seg_mask_roi_extractor
         }
 
         // ====================Parse detection information to generate a valid region mask======
+        SemanticPointCloudBuildData semantic_data;
+        SemanticPointCloudBuildData *semantic_data_ptr =
+            params_->enable_extraction ? &semantic_data : nullptr;
+
         cv::Mat mask_img = cv::Mat::zeros(params_->camera_height, params_->camera_width, CV_8UC1);
         bool parser_detect_info_status;
         RUN_AND_TIMING_PREFIX("PARSER_DETECT_INFO", 
                             params_->time_debug, 
-                            parser_detect_info_status = parserDetectInfo(detect_info_msg, mask_img));
+                            parser_detect_info_status = parserDetectInfo(
+                                detect_info_msg, mask_img, semantic_data_ptr));
         if (!parser_detect_info_status) 
         {
             RCLCPP_ERROR(get_logger(), "Detect info parsing failed !");
@@ -334,13 +339,14 @@ namespace seg_mask_roi_extractor
                                     getColorImage(depth_msg->header, color_img));
                 }
                 cv::Mat mask_label = cv::Mat::zeros(mask_img.size(), CV_8UC1);
-                pcl::PointCloud<pcl::PointXYZRGB>::Ptr extraction_cloud(
-                    new pcl::PointCloud<pcl::PointXYZRGB>);
+                pcl::PointCloud<PointXYZRGBSemantic>::Ptr extraction_cloud(
+                    new pcl::PointCloud<PointXYZRGBSemantic>);
                 bool generate_extraction_cloud;
                 RUN_AND_TIMING_PREFIX("CONVERT_DEPTH_TO_POINT_CLOUD_EXTRACTION",
                                 params_->time_debug,
-                                generate_extraction_cloud = convertDepthToPointcloud(
-                                    extraction_depth, mask_label, color_img, extraction_cloud));
+                                generate_extraction_cloud = convertDepthToSemanticPointcloud(
+                                    extraction_depth, mask_label, color_img, semantic_data,
+                                    extraction_cloud));
                 if (generate_extraction_cloud)
                 {
                     RUN_AND_TIMING_PREFIX("PUBLIC_FILTERED_POINT_CLOUD_EXTRACTION",
@@ -411,8 +417,15 @@ namespace seg_mask_roi_extractor
     }
 
     bool AISegMaskPointCloudROIExtractor::parserDetectInfo(const ai_msgs::msg::PerceptionTargets::ConstSharedPtr &detect_info_msg,
-                                                    cv::Mat &mask_img)
+                                                    cv::Mat &mask_img,
+                                                    SemanticPointCloudBuildData *semantic_data)
     {
+        if (semantic_data)
+        {
+            semantic_data->boxes.clear();
+            semantic_data->class_id_mask.release();
+        }
+
         std::vector<BoxInfo> filtered_all_box_info;
         cv::Mat seg_mask;
         cv::Mat detect_valid_area_mask  = cv::Mat::zeros(params_->camera_height, params_->camera_width, CV_8UC1);
@@ -455,6 +468,14 @@ namespace seg_mask_roi_extractor
 
                 std::memcpy(seg_mask.data, captures.features.data(), captures.features.size() * sizeof(float));
                 seg_mask.convertTo(seg_mask, CV_8UC1);
+
+                if (semantic_data)
+                {
+                    // 保留类别 ID，供点云转换时为每个点写入语义信息。
+                    cv::resize(seg_mask, semantic_data->class_id_mask,
+                               cv::Size(params_->camera_width, params_->camera_height),
+                               0, 0, cv::INTER_NEAREST);
+                }
 
                 cv::Mat mask_valid = cv::Mat::zeros(seg_mask.size(), CV_8UC1);
                 for (const auto& pair : target_names_confindece_) 
@@ -529,6 +550,10 @@ namespace seg_mask_roi_extractor
             return false;
         }
         cv::bitwise_and(seg_mask, detect_valid_area_mask, mask_img);
+        if (semantic_data)
+        {
+            semantic_data->boxes = std::move(filtered_all_box_info);
+        }
 
         return true;
     }
@@ -706,6 +731,137 @@ namespace seg_mask_roi_extractor
         catch (const std::exception &e)
         {
             RCLCPP_ERROR(get_logger(), "Error converting depth to point cloud: %s", e.what());
+            return false;
+        }
+
+        return true;
+    }
+
+    bool AISegMaskPointCloudROIExtractor::convertDepthToSemanticPointcloud(
+        const cv::Mat &depth,
+        const cv::Mat &mask,
+        const cv::Mat &color,
+        const SemanticPointCloudBuildData &semantic_data,
+        pcl::PointCloud<PointXYZRGBSemantic>::Ptr &cloud)
+    {
+        if (depth.size() != mask.size())
+        {
+            RCLCPP_ERROR(get_logger(), "Depth and mask images have different sizes! Skipping processing.");
+            return false;
+        }
+        if (!semantic_data.boxes.empty() &&
+            (semantic_data.class_id_mask.size() != depth.size() ||
+             semantic_data.class_id_mask.type() != CV_8UC1))
+        {
+            RCLCPP_ERROR(get_logger(), "Invalid class ID mask for semantic point cloud generation");
+            return false;
+        }
+
+        auto camera_info = getCameraInfo();
+        if (!camera_info)
+        {
+            RCLCPP_WARN(get_logger(), "Camera info not available, cannot convert to point cloud");
+            return false;
+        }
+
+        if (!cloud)
+        {
+            cloud.reset(new pcl::PointCloud<PointXYZRGBSemantic>);
+        }
+        cloud->clear();
+        cloud->points.reserve(depth.total());
+
+        bool has_color = !color.empty();
+        if (has_color && (color.size() != depth.size() || color.type() != CV_8UC3))
+        {
+            RCLCPP_WARN_THROTTLE(
+                get_logger(), *get_clock(), 3000,
+                "Color image must be 8UC3 and match the depth size; publishing white points");
+            has_color = false;
+        }
+
+        try
+        {
+            const double fx = camera_info->k[0];
+            const double fy = camera_info->k[4];
+            const double cx = camera_info->k[2];
+            const double cy = camera_info->k[5];
+
+            for (int v = 0; v < depth.rows; ++v)
+            {
+                const uint16_t *depth_row = depth.ptr<uint16_t>(v);
+                const uchar *mask_row = mask.ptr<uchar>(v);
+                const uchar *class_id_row = semantic_data.boxes.empty()
+                    ? nullptr : semantic_data.class_id_mask.ptr<uchar>(v);
+                const cv::Vec3b *color_row =
+                    has_color ? color.ptr<cv::Vec3b>(v) : nullptr;
+
+                for (int u = 0; u < depth.cols; ++u)
+                {
+                    if (mask_row[u] == 255)
+                    {
+                        continue;
+                    }
+
+                    const float depth_value = depth_row[u] * DEPTH_SACLAE;
+                    if (depth_value <= params_->min_depth ||
+                        depth_value > params_->max_depth ||
+                        std::isnan(depth_value) || std::isinf(depth_value))
+                    {
+                        continue;
+                    }
+
+                    std::int32_t class_id = -1;
+                    std::int32_t instance_id = -1;
+                    float confidence = 0.0F;
+                    for (size_t index = 0; index < semantic_data.boxes.size(); ++index)
+                    {
+                        const auto &box = semantic_data.boxes[index];
+                        if (u < box.x_offset || u >= box.x_offset + box.width ||
+                            v < box.y_offset || v >= box.y_offset + box.height ||
+                            class_id_row[u] != static_cast<int>(box.id) + 1)
+                        {
+                            continue;
+                        }
+
+                        class_id = static_cast<std::int32_t>(box.id);
+                        confidence = static_cast<float>(box.confidence);
+                        instance_id = static_cast<std::int32_t>(index);
+                        break;
+                    }
+
+                    PointXYZRGBSemantic point;
+                    point.x = (static_cast<float>(u) - cx) * depth_value / fx;
+                    point.y = (static_cast<float>(v) - cy) * depth_value / fy;
+                    point.z = depth_value;
+                    point.a = 255;
+                    if (color_row)
+                    {
+                        const cv::Vec3b &bgr = color_row[u];
+                        point.r = bgr[2];
+                        point.g = bgr[1];
+                        point.b = bgr[0];
+                    }
+                    else
+                    {
+                        point.r = 255;
+                        point.g = 255;
+                        point.b = 255;
+                    }
+                    point.class_id = class_id;
+                    point.confidence = confidence;
+                    point.instance_id = instance_id;
+                    cloud->push_back(point);
+                }
+            }
+
+            cloud->width = cloud->size();
+            cloud->height = 1;
+            cloud->is_dense = false;
+        }
+        catch (const std::exception &e)
+        {
+            RCLCPP_ERROR(get_logger(), "Error converting semantic depth to point cloud: %s", e.what());
             return false;
         }
 
