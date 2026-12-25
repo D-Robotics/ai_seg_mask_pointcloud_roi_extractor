@@ -21,6 +21,7 @@
 #include <mutex>
 #include <map>
 #include <cstdint>
+#include <cstddef>
 #include <iomanip>
 #include <sstream>
 #include <chrono>
@@ -42,6 +43,7 @@
 #include <pcl_conversions/pcl_conversions.h>
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
+#include <pcl/register_point_struct.h>
 #include <opencv2/opencv.hpp>  
 #include <cv_bridge/cv_bridge.h>
 
@@ -98,6 +100,24 @@ namespace seg_mask_roi_extractor
         BoxInfo() = default;
     };
 
+    /** 标准 PointCloud2 中提取点云的逐点语义数据。 */
+    struct SemanticPointCloudBuildData
+    {
+        std::vector<BoxInfo> boxes;
+        cv::Mat class_id_mask;
+    };
+
+    /** 利用 XYZRGB 原有对齐空间存储语义字段，保持每点 32 字节。 */
+    struct PointXYZRGBSemantic
+    {
+        PCL_ADD_POINT4D;
+        PCL_ADD_RGB;
+        std::int32_t class_id;
+        float confidence;
+        std::int32_t instance_id;
+        PCL_MAKE_ALIGNED_OPERATOR_NEW
+    };
+
         /**
     * @brief Parameters for depth edge extraction algorithm
     * Contains configuration parameters for depth-based mask extraction,
@@ -126,7 +146,7 @@ namespace seg_mask_roi_extractor
         std::string  filtered_depth_topic{""};         ///< Removal depth image topic name
         std::string  filtered_depth_extraction_topic{"/filtered_depth_img_extraction"};  ///< Extraction depth image topic
         std::string  filtered_cloud_topic{""};         ///< Removal point cloud topic name
-        std::string  filtered_cloud_extraction_topic{"/filtered_depth_cloud_extraction"};  ///< Extraction point cloud topic
+        std::string  filtered_cloud_extraction_topic{"/roi/pointclouds"};  ///< Extraction point cloud topic
         std::string segmentation_rgb_topic{"/ai_mask/segmentation_rgb"};  ///< YOLO detection and segmentation RGB topic
         std::string roi_removal_rgb_topic{"/ai_mask/roi_removal_rgb"};  ///< ROI removal RGB topic
         std::string roi_extraction_rgb_topic{"/ai_mask/roi_extraction_rgb"};  ///< ROI extraction RGB topic
@@ -275,7 +295,7 @@ namespace seg_mask_roi_extractor
             node->declare_parameter("filtered_depth_topic", "filtered_depth_img");
             node->declare_parameter("filtered_depth_extraction_topic", "/filtered_depth_img_extraction");
             node->declare_parameter("filtered_cloud_topic", "filtered_depth_cloud");
-            node->declare_parameter("filtered_cloud_extraction_topic", "/filtered_depth_cloud_extraction");
+            node->declare_parameter("filtered_cloud_extraction_topic", "/roi/pointclouds");
             node->declare_parameter("segmentation_rgb_topic", "/ai_mask/segmentation_rgb");
             node->declare_parameter("roi_removal_rgb_topic", "/ai_mask/roi_removal_rgb");
             node->declare_parameter("roi_extraction_rgb_topic", "/ai_mask/roi_extraction_rgb");
@@ -493,6 +513,11 @@ namespace seg_mask_roi_extractor
                             double timestamp,
                             rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr publisher);
 
+           void pubPointCloud(const pcl::PointCloud<PointXYZRGBSemantic>::ConstPtr cloud,
+                            std::string frame_id,
+                            double timestamp,
+                            rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr publisher);
+
         private:
             /**
             * @brief Callback function for synchronized depth and mask messages
@@ -527,7 +552,8 @@ namespace seg_mask_roi_extractor
             * @return True if parsing is successful, false otherwise
             */
             bool parserDetectInfo(const ai_msgs::msg::PerceptionTargets::ConstSharedPtr &detect_info_msg,
-                            cv::Mat &mask_img);
+                            cv::Mat &mask_img,
+                            SemanticPointCloudBuildData *semantic_data = nullptr);
 
             /**
             * @brief Camera info callback function
@@ -599,6 +625,14 @@ namespace seg_mask_roi_extractor
                                         const cv::Mat& mask,
                                         const cv::Mat& color,
                                         pcl::PointCloud<pcl::PointXYZRGB>::Ptr &cloud);
+
+            /** 单次遍历生成带类别、置信度和帧内实例 ID 的标准 PointCloud2。 */
+            bool convertDepthToSemanticPointcloud(
+                const cv::Mat &depth,
+                const cv::Mat &mask,
+                const cv::Mat &color,
+                const SemanticPointCloudBuildData &semantic_data,
+                pcl::PointCloud<PointXYZRGBSemantic>::Ptr &cloud);
 
             /**
             * @brief Callback function for dynamic parameters
@@ -702,7 +736,27 @@ namespace seg_mask_roi_extractor
 
     };
 
-} 
+}
+
+POINT_CLOUD_REGISTER_POINT_STRUCT(
+    seg_mask_roi_extractor::PointXYZRGBSemantic,
+    (float, x, x)
+    (float, y, y)
+    (float, z, z)
+    (float, rgb, rgb)
+    (std::int32_t, class_id, class_id)
+    (float, confidence, confidence)
+    (std::int32_t, instance_id, instance_id)
+)
+
+static_assert(sizeof(seg_mask_roi_extractor::PointXYZRGBSemantic) == 32,
+              "Semantic point must retain the 32-byte XYZRGB layout");
+static_assert(offsetof(seg_mask_roi_extractor::PointXYZRGBSemantic, class_id) == 20,
+              "Unexpected class_id offset");
+static_assert(offsetof(seg_mask_roi_extractor::PointXYZRGBSemantic, confidence) == 24,
+              "Unexpected confidence offset");
+static_assert(offsetof(seg_mask_roi_extractor::PointXYZRGBSemantic, instance_id) == 28,
+              "Unexpected instance_id offset");
 
 // // Register the component with class_loader
 // RCLCPP_COMPONENTS_REGISTER_NODE(seg_mask_roi_extractor::AISegMaskPointCloudROIExtractor)

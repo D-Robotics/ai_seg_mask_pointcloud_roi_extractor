@@ -165,7 +165,7 @@ ws://192.168.186.10:8765
 | 上方右侧 | Mask 提取 RGB，保留腐蚀后的 ROI，被清除背景为粉色 | `/ai_mask/roi_extraction_rgb` |
 | 下方左侧 | StereoNet 原始点云 | `/StereoNetNode/stereonet_pointcloud2` |
 | 下方中间 | Mask 剔除点云 | `/filtered_depth_cloud` |
-| 下方右侧 | Mask 提取点云 | `/filtered_depth_cloud_extraction` |
+| 下方右侧 | Mask 提取点云 | `/roi/pointclouds` |
 
 六宫格动态效果。上排从左到右：分割 RGB、Mask 剔除 RGB、Mask 提取 RGB；下排从左到右：原始点云、Mask 剔除点云、Mask 提取点云：
 
@@ -214,7 +214,7 @@ ros2 launch ai_seg_mask_pointcloud_roi_extractor ai_seg_mask_pointcloud_roi_extr
 | ROI 提取深度图 | `/filtered_depth_img_extraction` | `sensor_msgs/msg/Image` | `enable_extraction=true`，每帧处理成功后发布 |
 | 剔除结果有效深度掩码 | `/filtered_depth_mask` | `sensor_msgs/msg/Image` | 剔除开启且 `debug=true` |
 | ROI 剔除 XYZRGB 调试点云 | `/filtered_depth_cloud` | `sensor_msgs/msg/PointCloud2` | 剔除开启且 `debug=true` |
-| ROI 提取 XYZRGB 点云 | `/filtered_depth_cloud_extraction` | `sensor_msgs/msg/PointCloud2` | `enable_extraction=true`，不受 `debug` 控制 |
+| ROI 提取 XYZRGB + 逐点语义点云 | `/roi/pointclouds` | `sensor_msgs/msg/PointCloud2` | `enable_extraction=true`，不受 `debug` 控制 |
 | YOLO 分割 RGB | `/ai_mask/segmentation_rgb` | `sensor_msgs/msg/Image` | 参数开启且本话题有订阅者 |
 | ROI 剔除 RGB | `/ai_mask/roi_removal_rgb` | `sensor_msgs/msg/Image` | 剔除开启、RGB 参数开启且本话题有订阅者；ROI 为粉色 |
 | ROI 提取 RGB | `/ai_mask/roi_extraction_rgb` | `sensor_msgs/msg/Image` | 提取开启、RGB 参数开启且本话题有订阅者；背景为粉色 |
@@ -224,7 +224,19 @@ ros2 launch ai_seg_mask_pointcloud_roi_extractor ai_seg_mask_pointcloud_roi_extr
 
 图像和点云沿用输入深度图的时间戳与 `frame_id`。颜色取自时间戳最接近且误差不超过 `0.1s` 的左目帧；无匹配颜色时点云使用白色，RGB 输出跳过该帧。
 
-两项耗时均使用单调时钟，从同步消息进入 AI Mask 回调开始：剔除耗时在 `/filtered_depth_img` 发布调用完成时结束，不包含剔除调试点云；提取耗时在 `/filtered_depth_cloud_extraction` 发布调用完成时结束。两者都不包含 StereoNet、DNN 推理、后续 RGB 渲染、Foxglove 传输和显示耗时。两路同时开启时，提取耗时包含其终点之前实际执行的剔除处理时间。
+提取点云仍使用标准 `sensor_msgs/msg/PointCloud2`，并在 `fields` 和每个点的 `data` 记录中增加语义信息。字段布局如下，`point_step=32` 字节：
+
+| 字段 | 类型 | 偏移量 | 含义 |
+|---|---|---:|---|
+| `x` / `y` / `z` | `FLOAT32` | 0 / 4 / 8 | 三维坐标，单位米 |
+| `rgb` | `FLOAT32` | 16 | 打包 RGB 颜色 |
+| `class_id` | `INT32` | 20 | COCO 类别 ID，例如 `person=0`、`bottle=39`、`cup=41`、`chair=56` |
+| `confidence` | `FLOAT32` | 24 | 该点所属检测 ROI 的置信度 |
+| `instance_id` | `INT32` | 28 | 每帧通过筛选的 ROI 顺序编号，从 0 开始，不承诺跨帧跟踪 |
+
+三个语义字段复用原 XYZRGB 点记录中的对齐空间，不增加每点字节数。相同类别的不同检测框使用不同 `instance_id`；同类 ROI 重叠时，点归属于检测顺序中的第一个匹配 ROI。无法关联到具体 ROI 的点保留坐标和颜色，但使用 `class_id=-1`、`confidence=0.0`、`instance_id=-1` 表示未知语义。剔除调试点云 `/filtered_depth_cloud` 保持原 XYZRGB 格式，不增加这些字段。
+
+两项耗时均使用单调时钟，从同步消息进入 AI Mask 回调开始：剔除耗时在 `/filtered_depth_img` 发布调用完成时结束，不包含剔除调试点云；提取耗时在 `/roi/pointclouds` 发布调用完成时结束。两者都不包含 StereoNet、DNN 推理、后续 RGB 渲染、Foxglove 传输和显示耗时。两路同时开启时，提取耗时包含其终点之前实际执行的剔除处理时间。
 
 ## 5. 简化处理流程
 
@@ -252,7 +264,7 @@ ExactTime 严格时间戳同步
 ros2 topic hz /filtered_depth_img
 ros2 topic hz /filtered_depth_img_extraction
 ros2 topic hz /filtered_depth_cloud
-ros2 topic hz /filtered_depth_cloud_extraction
+ros2 topic hz /roi/pointclouds
 ros2 topic hz /ai_mask/segmentation_rgb
 ros2 topic hz /ai_mask/roi_removal_rgb
 ros2 topic hz /ai_mask/roi_extraction_rgb
@@ -265,6 +277,8 @@ ros2 topic echo /ai_mask/extraction_latency_ms --field data
 ## 7. 资源占用实测（全部可视化关闭）
 
 以下结果来自 **RDK X5 板端测试**，分别测量 Mask 关闭、仅剔除、仅提取、剔除和提取同时开启四种组合。
+
+> 这些数值是增加逐点语义字段之前的历史结果；当前提取点云会增加 ROI 关联处理，当前版本资源占用需要重新测试。
 
 ### 7.1 测试条件
 
@@ -290,7 +304,7 @@ CPU 统计对象为本轮测试 Launch 及其后代进程，包含相机、Stere
 
 ### 7.3 Mask 处理耗时
 
-剔除耗时终点是 `/filtered_depth_img` 发布完成；提取耗时终点是 `/filtered_depth_cloud_extraction` 发布完成，因此两者包含的处理阶段不同。
+剔除耗时终点是 `/filtered_depth_img` 发布完成；提取耗时终点是 `/roi/pointclouds` 发布完成，因此两者包含的处理阶段不同。
 
 | 测试情景 | 剔除平均 | 剔除 P95 | 剔除峰值 | 提取平均 | 提取 P95 | 提取峰值 |
 |---|---:|---:|---:|---:|---:|---:|

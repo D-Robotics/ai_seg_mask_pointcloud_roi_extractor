@@ -166,7 +166,7 @@ Add three **Image** panels and three **3D** panels as follows:
 | Top right | Mask extraction RGB using the eroded ROI, with the removed background in pink | `/ai_mask/roi_extraction_rgb` |
 | Bottom left | Original StereoNet point cloud | `/StereoNetNode/stereonet_pointcloud2` |
 | Bottom center | Mask removal point cloud | `/filtered_depth_cloud` |
-| Bottom right | Mask extraction point cloud | `/filtered_depth_cloud_extraction` |
+| Bottom right | Mask extraction point cloud | `/roi/pointclouds` |
 
 Six-panel animation. Top row, left to right: segmentation RGB, Mask removal RGB, Mask extraction RGB. Bottom row, left to right: original cloud, Mask removal cloud, Mask extraction cloud:
 
@@ -214,7 +214,7 @@ Depth and DNN segmentation messages must have exactly the same timestamp.
 | ROI extraction depth | `/filtered_depth_img_extraction` | `sensor_msgs/msg/Image` | `enable_extraction=true`, after each successfully processed frame |
 | Removal valid-depth mask | `/filtered_depth_mask` | `sensor_msgs/msg/Image` | Removal enabled and `debug=true` |
 | ROI removal XYZRGB debug cloud | `/filtered_depth_cloud` | `sensor_msgs/msg/PointCloud2` | Removal enabled and `debug=true` |
-| ROI extraction XYZRGB cloud | `/filtered_depth_cloud_extraction` | `sensor_msgs/msg/PointCloud2` | `enable_extraction=true`, independent of `debug` |
+| ROI extraction XYZRGB cloud with per-point semantics | `/roi/pointclouds` | `sensor_msgs/msg/PointCloud2` | `enable_extraction=true`, independent of `debug` |
 | YOLO segmentation RGB | `/ai_mask/segmentation_rgb` | `sensor_msgs/msg/Image` | Enabled and actively subscribed |
 | ROI removal RGB | `/ai_mask/roi_removal_rgb` | `sensor_msgs/msg/Image` | Removal and RGB enabled, and subscribed; removed ROI is pink |
 | ROI extraction RGB | `/ai_mask/roi_extraction_rgb` | `sensor_msgs/msg/Image` | Extraction and RGB enabled, and subscribed; removed background is pink |
@@ -224,7 +224,19 @@ Depth and DNN segmentation messages must have exactly the same timestamp.
 
 Images and clouds inherit the input depth timestamp and `frame_id`. Colors come from the nearest left frame within `0.1s`; clouds fall back to white if no matching color is available, while RGB outputs skip that frame.
 
-Both latency metrics use a monotonic clock from synchronized callback entry. Removal latency ends when the `/filtered_depth_img` publish call completes and excludes the removal debug cloud. Extraction latency ends when the `/filtered_depth_cloud_extraction` publish call completes. Both exclude StereoNet, DNN inference, subsequent RGB rendering, Foxglove transport, and display rendering. When both pipelines are enabled, extraction latency includes any removal processing that actually runs before its endpoint.
+The extraction cloud still uses standard `sensor_msgs/msg/PointCloud2`, with semantic fields added to both `fields` and every point record in `data`. Its layout is as follows, with `point_step=32` bytes:
+
+| Field | Type | Offset | Description |
+|---|---|---:|---|
+| `x` / `y` / `z` | `FLOAT32` | 0 / 4 / 8 | 3D coordinates in meters |
+| `rgb` | `FLOAT32` | 16 | Packed RGB color |
+| `class_id` | `INT32` | 20 | COCO class ID, such as `person=0`, `bottle=39`, `cup=41`, and `chair=56` |
+| `confidence` | `FLOAT32` | 24 | Confidence of the detection ROI owning the point |
+| `instance_id` | `INT32` | 28 | Zero-based index of the filtered ROI within each frame; not a cross-frame tracking ID |
+
+The semantic fields reuse alignment space in the original XYZRGB point record, so the per-point byte count does not increase. Different detections of the same class receive different `instance_id` values. For overlapping ROIs of the same class, the first matching ROI in detection order owns the point. A point that cannot be associated with a specific ROI keeps its coordinates and color but uses `class_id=-1`, `confidence=0.0`, and `instance_id=-1` for unknown semantics. The removal debug cloud `/filtered_depth_cloud` retains its original XYZRGB layout without these fields.
+
+Both latency metrics use a monotonic clock from synchronized callback entry. Removal latency ends when the `/filtered_depth_img` publish call completes and excludes the removal debug cloud. Extraction latency ends when the `/roi/pointclouds` publish call completes. Both exclude StereoNet, DNN inference, subsequent RGB rendering, Foxglove transport, and display rendering. When both pipelines are enabled, extraction latency includes any removal processing that actually runs before its endpoint.
 
 ## 5. Simplified Data Flow
 
@@ -252,7 +264,7 @@ Generate the final ROI: dilate for removal, erode for extraction
 ros2 topic hz /filtered_depth_img
 ros2 topic hz /filtered_depth_img_extraction
 ros2 topic hz /filtered_depth_cloud
-ros2 topic hz /filtered_depth_cloud_extraction
+ros2 topic hz /roi/pointclouds
 ros2 topic hz /ai_mask/segmentation_rgb
 ros2 topic hz /ai_mask/roi_removal_rgb
 ros2 topic hz /ai_mask/roi_extraction_rgb
@@ -265,6 +277,8 @@ ros2 topic echo /ai_mask/extraction_latency_ms --field data
 ## 7. Measured Resource Usage with All Visualization Disabled
 
 These results come from **RDK X5 board tests** with Mask disabled, removal only, extraction only, and both removal and extraction enabled.
+
+> These values are historical results from before per-point semantic fields were added. The current extraction cloud adds ROI association work, so resource usage must be measured again for this version.
 
 ### 7.1 Test Conditions
 
@@ -290,7 +304,7 @@ CPU covers the test Launch and all descendant processes, including the camera, S
 
 ### 7.3 Mask Processing Latency
 
-Removal latency ends when `/filtered_depth_img` is published, while extraction latency ends when `/filtered_depth_cloud_extraction` is published. The two metrics therefore cover different processing stages.
+Removal latency ends when `/filtered_depth_img` is published, while extraction latency ends when `/roi/pointclouds` is published. The two metrics therefore cover different processing stages.
 
 | Scenario | Removal avg | Removal P95 | Removal peak | Extraction avg | Extraction P95 | Extraction peak |
 |---|---:|---:|---:|---:|---:|---:|

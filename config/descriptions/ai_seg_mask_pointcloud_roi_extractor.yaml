@@ -124,7 +124,7 @@ seg_mask:
       description: "仅保留 ROI 的提取点云话题"
       description_en: "Point cloud topic containing only the extracted ROI"
       type: "string"
-      default_value: "/filtered_depth_cloud_extraction"
+      default_value: "/roi/pointclouds"
       range: []
       unit: ""
 
